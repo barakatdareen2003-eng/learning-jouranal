@@ -6,6 +6,7 @@ export const metadata = {
   description: "Inventory management, movement logs, and restock draft workflow",
 };
 
+
 export default function RootLayout({ children }) {
   return (
     <html lang="en">

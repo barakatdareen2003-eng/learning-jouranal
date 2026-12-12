@@ -7,7 +7,6 @@
   - Restock Draft: Plans restock quantities without changing on-hand stock until applied.
 - Selection State during Search: Items remain selectable via click or keyboard (Tab and Enter), and the action panel stays clear about the selected item.
 - Storage Safety: Reset removes only stock_studio_* keys in localStorage and leaves unrelated browser keys untouched.
-
 ## 2. Test Verification Matrix (Expected vs Actual)
 - Valid Sale (qty 3): Decreases stock by 3 units and adds a log entry together. Status: PASS.
 - Oversell Check (stock 4, sell 5): Blocks sale and keeps stock and history unchanged. Status: PASS.

@@ -1,5 +1,5 @@
-
 "use client";
+
 
 import { useState } from "react";
 import { useStock } from "../../context/StockContext";

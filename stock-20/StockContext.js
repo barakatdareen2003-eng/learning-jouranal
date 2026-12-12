@@ -22,6 +22,7 @@ const DEFAULT_HISTORY = [
     note: "Initial weekly batch",
     timestamp: "Today, 09:30 AM",
   },
+  
   {
     id: "TX-1002",
     type: "SALE",

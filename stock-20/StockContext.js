@@ -22,7 +22,6 @@ const DEFAULT_HISTORY = [
     note: "Initial weekly batch",
     timestamp: "Today, 09:30 AM",
   },
-  
   {
     id: "TX-1002",
     type: "SALE",
@@ -36,41 +35,68 @@ const DEFAULT_HISTORY = [
 
 const StockContext = createContext(null);
 
+function formatTime() {
+  return new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
 export function StockProvider({ children }) {
   const [products, setProducts] = useState(DEFAULT_PRODUCTS);
   const [history, setHistory] = useState(DEFAULT_HISTORY);
   const [restockDraft, setRestockDraft] = useState({});
   const [hydrated, setHydrated] = useState(false);
+  const [storageWarning, setStorageWarning] = useState(null);
+  const [forceSaveFail, setForceSaveFail] = useState(false);
 
   useEffect(() => {
     try {
       const saved = window.localStorage.getItem(STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed.products)) setProducts(parsed.products);
-        if (Array.isArray(parsed.history)) setHistory(parsed.history);
+        if (!parsed || !Array.isArray(parsed.products) || !Array.isArray(parsed.history)) {
+          throw new Error("Invalid saved data shape.");
+        }
+        setProducts(parsed.products);
+        setHistory(parsed.history);
         if (parsed.restockDraft && typeof parsed.restockDraft === "object") {
           setRestockDraft(parsed.restockDraft);
         }
+        setStorageWarning(null);
       }
     } catch (err) {
-      console.error("Failed to load stock data:", err);
+      console.error("Failed to read stock data:", err);
+      // لا نكتب فوق البيانات التالفة في localStorage تلقائياً
+      setStorageWarning(
+        "Saved data could not be read and was not overwritten. Showing in-memory defaults until you retry or reset."
+      );
     } finally {
       setHydrated(true);
     }
   }, []);
 
-  useEffect(() => {
-    if (!hydrated) return;
+  function persistSnapshot(nextProducts, nextHistory, nextDraft) {
+    if (forceSaveFail) {
+      const msg = "Save failed (simulated/storage error). Stock and history were not changed.";
+      setStorageWarning(msg);
+      return { ok: false, error: msg };
+    }
     try {
       window.localStorage.setItem(
         STORAGE_KEY,
-        JSON.stringify({ products, history, restockDraft })
+        JSON.stringify({
+          products: nextProducts,
+          history: nextHistory,
+          restockDraft: nextDraft,
+        })
       );
+      setStorageWarning(null);
+      return { ok: true };
     } catch (err) {
       console.error("Failed to save stock data:", err);
+      const msg = "Save failed: storage is full or blocked. Stock and history remain unchanged.";
+      setStorageWarning(msg);
+      return { ok: false, error: msg };
     }
-  }, [products, history, restockDraft, hydrated]);
+  }
 
   function validateQuantity(rawQty) {
     const num = Number(rawQty);
@@ -82,28 +108,28 @@ export function StockProvider({ children }) {
 
   function recordMovement({ productId, type, rawQuantity, note = "" }) {
     const check = validateQuantity(rawQuantity);
-    if (!check.valid) {
-      return { ok: false, error: check.error };
-    }
+    if (!check.valid) return { ok: false, error: check.error };
 
     const qty = check.value;
     const target = products.find((p) => p.id === productId);
-    if (!target) {
-      return { ok: false, error: "Selected product was not found." };
-    }
+    if (!target) return { ok: false, error: "Selected product was not found." };
 
-    if (type === "SALE" && target.stock < qty) {
+    if ((type === "SALE" || type === "RETURN_OUT") && target.stock < qty) {
       return {
         ok: false,
-        error: "Insufficient stock for " + target.name + ". Available: " + target.stock + ".",
+        error: `Insufficient stock for ${target.name}. Available: ${target.stock}.`,
       };
     }
 
-    const nextStock = type === "SALE" ? target.stock - qty : target.stock + qty;
+    const isDecrease = type === "SALE";
+    const nextStock = isDecrease ? target.stock - qty : target.stock + qty;
 
-    setProducts((prev) =>
-      prev.map((item) => (item.id === productId ? { ...item, stock: nextStock } : item))
+    const nextProducts = products.map((item) =>
+      item.id === productId ? { ...item, stock: nextStock } : item
     );
+
+    const defaultNote =
+      type === "SALE" ? "Stock sale" : type === "RETURN" ? "Customer return" : "Stock restock";
 
     const entry = {
       id: "TX-" + Date.now().toString().slice(-5),
@@ -111,33 +137,39 @@ export function StockProvider({ children }) {
       productId: target.id,
       productName: target.name,
       quantity: qty,
-      note: note.trim() || (type === "SALE" ? "Stock sale" : "Stock restock"),
-      timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      note: note.trim() || defaultNote,
+      timestamp: formatTime(),
     };
 
-    setHistory((prev) => [entry, ...prev]);
-    return { ok: true, message: (type === "SALE" ? "Sale" : "Restock") + " recorded (" + qty + " units)." };
+    const nextHistory = [entry, ...history];
+    const saved = persistSnapshot(nextProducts, nextHistory, restockDraft);
+    if (!saved.ok) {
+      return { ok: false, error: saved.error };
+    }
+
+    setProducts(nextProducts);
+    setHistory(nextHistory);
+
+    const label = type === "SALE" ? "Sale" : type === "RETURN" ? "Return" : "Restock";
+    return { ok: true, message: `${label} recorded (${qty} units).` };
   }
 
   function setDraftQuantity(productId, rawQty) {
+    let nextDraft;
     if (rawQty === "" || rawQty === null || rawQty === undefined) {
-      setRestockDraft((prev) => {
-        const copy = { ...prev };
-        delete copy[productId];
-        return copy;
-      });
-      return { ok: true };
+      nextDraft = { ...restockDraft };
+      delete nextDraft[productId];
+    } else {
+      const check = validateQuantity(rawQty);
+      if (!check.valid) return { ok: false, error: check.error };
+      nextDraft = { ...restockDraft, [productId]: check.value };
     }
 
-    const check = validateQuantity(rawQty);
-    if (!check.valid) {
-      return { ok: false, error: check.error };
-    }
+    // حفظ المسودة فقط دون لمس المخزون أو السجل
+    const saved = persistSnapshot(products, history, nextDraft);
+    if (!saved.ok) return { ok: false, error: saved.error };
 
-    setRestockDraft((prev) => ({
-      ...prev,
-      [productId]: check.value,
-    }));
+    setRestockDraft(nextDraft);
     return { ok: true };
   }
 
@@ -147,49 +179,56 @@ export function StockProvider({ children }) {
       return { ok: false, error: "Restock draft is empty. Add valid quantities (1-1000) first." };
     }
 
-    for (const [productId, qty] of entries) {
+    for (const [, qty] of entries) {
       const check = validateQuantity(qty);
-      if (!check.valid) {
-        return { ok: false, error: check.error };
-      }
+      if (!check.valid) return { ok: false, error: check.error };
     }
 
     const newLogs = [];
-    setProducts((prev) =>
-      prev.map((item) => {
-        const addQty = Number(restockDraft[item.id] || 0);
-        if (addQty > 0) {
-          newLogs.push({
-            id: "TX-" + Date.now().toString().slice(-5) + "-" + item.id,
-            type: "RESTOCK",
-            productId: item.id,
-            productName: item.name,
-            quantity: addQty,
-            note: "Applied from Restock Draft",
-            timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-          });
-          return { ...item, stock: item.stock + addQty };
-        }
-        return item;
-      })
-    );
+    const nextProducts = products.map((item) => {
+      const addQty = Number(restockDraft[item.id] || 0);
+      if (addQty > 0) {
+        newLogs.push({
+          id: `TX-${Date.now().toString().slice(-5)}-${item.id}`,
+          type: "RESTOCK",
+          productId: item.id,
+          productName: item.name,
+          quantity: addQty,
+          note: "Applied from Restock Draft",
+          timestamp: formatTime(),
+        });
+        return { ...item, stock: item.stock + addQty };
+      }
+      return item;
+    });
 
-    if (newLogs.length > 0) {
-      setHistory((prev) => [...newLogs, ...prev]);
+    const nextHistory = [...newLogs, ...history];
+    const saved = persistSnapshot(nextProducts, nextHistory, {});
+    if (!saved.ok) {
+      return { ok: false, error: saved.error };
     }
+
+    setProducts(nextProducts);
+    setHistory(nextHistory);
     setRestockDraft({});
     return { ok: true, message: "Restock draft applied and inventory updated." };
   }
 
+  function retrySave() {
+    return persistSnapshot(products, history, restockDraft);
+  }
+
   function resetShopData() {
-    setProducts(DEFAULT_PRODUCTS);
-    setHistory(DEFAULT_HISTORY);
-    setRestockDraft({});
     try {
       window.localStorage.removeItem(STORAGE_KEY);
     } catch (err) {
       console.error("Failed to clear storage:", err);
+      return { ok: false, error: "Could not clear saved shop data." };
     }
+    setProducts(DEFAULT_PRODUCTS);
+    setHistory(DEFAULT_HISTORY);
+    setRestockDraft({});
+    setStorageWarning(null);
     return { ok: true, message: "Shop data reset to default values." };
   }
 
@@ -200,10 +239,14 @@ export function StockProvider({ children }) {
         history,
         restockDraft,
         hydrated,
+        storageWarning,
+        forceSaveFail,
+        setForceSaveFail,
         validateQuantity,
         recordMovement,
         setDraftQuantity,
         applyRestockDraft,
+        retrySave,
         resetShopData,
       }}
     >
@@ -214,8 +257,6 @@ export function StockProvider({ children }) {
 
 export function useStock() {
   const ctx = useContext(StockContext);
-  if (!ctx) {
-    throw new Error("useStock must be used inside StockProvider");
-  }
+  if (!ctx) throw new Error("useStock must be used inside StockProvider");
   return ctx;
 }
